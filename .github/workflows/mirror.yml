@@ -1,0 +1,133 @@
+# FeedMaker mirror 1.0.0 (2026-12-24)
+# Canada.ca does not answer Cloudflare Workers, so GitHub reads two public IRCC lists every 3 hours
+# and saves them here as feeds. The FeedMaker Worker then serves them to Feedly.
+name: mirror
+on:
+  push:
+    paths: ['.github/workflows/mirror.yml']
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: mirror
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read Canada.ca
+        shell: python
+        run: |
+          import datetime, html, os, re, sys, time, urllib.request
+          import xml.etree.ElementTree as ET
+          from xml.sax.saxutils import escape, quoteattr
+
+          SITE = 'https://www.canada.ca'
+          NEWS = SITE + '/en/immigration-refugees-citizenship/news/'
+          API = ('https://api.io.canada.ca/io-server/gc/news/en/v2?dept=departmentofcitizenshipandimmigration'
+                 '&type=newsreleases&sort=publishedDate&orderBy=desc&pick=50&format=atom')
+          ATOM = '{http://www.w3.org/2005/Atom}'
+          AGENT = 'FeedMakerMirror/1.0 (+https://github.com/%s)' % os.environ.get('GITHUB_REPOSITORY', 'local')
+
+          def get(url):
+              for attempt in range(3):
+                  try:
+                      req = urllib.request.Request(url, headers={'User-Agent': AGENT})
+                      return urllib.request.urlopen(req, timeout=60).read().decode('utf-8')
+                  except Exception as e:
+                      print('attempt', attempt + 1, url, e)
+                      if attempt == 2:
+                          raise
+                      time.sleep(20)
+
+          def clean(s):
+              return ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', s)).split())
+
+          # rows are (link, title, time, summary)
+          def save(name, title, page, rows):
+              rows = sorted(rows, key=lambda r: r[2][:10], reverse=True)[:80]
+              with open(name, 'w', encoding='utf-8') as f:
+                  f.write('<?xml version="1.0" encoding="UTF-8"?>\n<feed xmlns="http://www.w3.org/2005/Atom">\n')
+                  f.write('<title>%s</title><id>%s</id><updated>%s</updated><link href=%s/>\n'
+                          % (escape(title), escape(page), rows[0][2], quoteattr(page)))
+                  for link, name_, when, text in rows:
+                      f.write('<entry><title>%s</title><id>%s</id><updated>%s</updated><link href=%s/><summary>%s</summary></entry>\n'
+                              % (escape(name_), escape(link), when, quoteattr(link), escape(text)))
+                  f.write('</feed>\n')
+              print(name, len(rows), 'items, newest', rows[0][2][:10], rows[0][1])
+
+          def notices():
+              page = get(NEWS + 'notices.html')
+              rows, seen = [], set()
+              for link, title, rest in re.findall(r'<li[^>]*>\s*<a [^>]*?href="([^"]+)"[^>]*>(.*?)</a>(.*?)</li>', page, re.S):
+                  m = re.search(r'([A-Z][a-z]+) (\d{1,2}), (20\d\d)|(\d{1,2}) ([A-Z][a-z]+) (20\d\d)', clean(rest))
+                  if not m:
+                      continue
+                  month, day, year = (m[1], m[2], m[3]) if m[1] else (m[5], m[4], m[6])
+                  try:
+                      when = datetime.datetime.strptime(f'{day} {month} {year}', '%d %B %Y').strftime('%Y-%m-%dT17:00:00Z')
+                  except ValueError:
+                      continue
+                  link = html.unescape(link)
+                  link = SITE + link if link.startswith('/') else link
+                  if link not in seen:
+                      seen.add(link)
+                      rows.append((link, clean(title), when, ''))
+              if len(rows) < 20:
+                  raise RuntimeError('the notices page changed: only %d items found' % len(rows))
+              save('notices.xml', 'IRCC Notices', NEWS + 'notices.html', rows)
+
+          def read(xml):
+              out = []
+              xml = re.sub(r'&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)', '&amp;', xml)
+              for e in ET.fromstring(xml.encode('utf-8')).iter(ATOM + 'entry'):
+                  link = e.find(ATOM + 'link').get('href')
+                  out.append((link, clean(e.findtext(ATOM + 'title')), e.findtext(ATOM + 'updated'), clean(e.findtext(ATOM + 'summary') or '')))
+              return out
+
+          # The government feed drops some releases after a while, so everything seen once is kept.
+          # These six were already gone from it on 2026-12-24.
+          LOST = [
+              ('2026-11-12', '11/minister-metlege-diab-highlights-how-canada-is-working-with-provinces-and-territories-to-support-worker-retention', 'Minister Metlege Diab highlights how Canada is working with provinces and territories to support worker retention'),
+              ('2026-11-12', '11/peter-fragiskatos-highlights-government-of-canadas-investments-from-budget-2026-masters-of-our-destiny0', 'Peter Fragiskatos highlights Government of Canada’s investments from Budget 2026: Masters of our destiny'),
+              ('2026-11-10', '11/minister-metlege-diab-highlights-budget-2026-investments-in-culture-creativity-and-access-to-the-arts', 'Minister Metlege Diab highlights Budget 2026 investments in culture, creativity, and access to the arts'),
+              ('2026-11-10', '11/canada-takes-action-to-efficiently-process-existing-permanent-residence-applications-for-ukrainians-and-hong-kongers', 'Canada takes action to efficiently process existing permanent residence applications for Ukrainians and Hong Kongers'),
+              ('2026-11-09', '11/canada-creates-a-permanent-immigration-pathway-to-help-rural-communities-attract-and-retain-talent0', 'Canada creates a permanent immigration pathway to help rural communities attract and retain talent'),
+              ('2026-11-03', '11/canada-modernizes-the-asylum-system-to-support-timely-decisions0', 'Canada modernizes the asylum system to support timely decisions'),
+          ]
+
+          def news():
+              rows = {}
+              for day, slug, title in LOST:
+                  link = NEWS + '2026/' + slug + '.html'
+                  rows[link] = (link, title, day + 'T17:00:00Z', '')
+              if os.path.exists('news.xml'):
+                  rows.update((r[0], r) for r in read(open('news.xml', encoding='utf-8').read()))
+              fresh = read(get(API))
+              if not fresh:
+                  raise RuntimeError('the government news feed is empty')
+              rows.update((r[0], r) for r in fresh)
+              save('news.xml', 'IRCC News Releases', NEWS[:-1] + '.html', rows.values())
+
+          failed = False
+          for job in (notices, news):
+              try:
+                  job()
+              except Exception as e:
+                  failed = True
+                  print('::error::%s: %s' % (job.__name__, e))
+          # One commit a month keeps GitHub from pausing the schedule on a quiet repository.
+          open('checked.txt', 'w').write(datetime.date.today().strftime('%Y-%m\n'))
+          open(os.environ.get('GITHUB_OUTPUT', os.devnull), 'a').write('failed=%s\n' % failed)
+        id: read
+      - name: Save
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git diff --cached --quiet || { git commit -m 'Update feeds' && git push; }
+      - name: Report a problem
+        if: steps.read.outputs.failed == 'True'
+        run: exit 1
